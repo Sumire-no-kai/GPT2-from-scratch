@@ -45,6 +45,8 @@ Mac 用于学习、调试和小实验，Windows 作为主要训练机器。先�
 - [前置知识大纲](docs/prerequisites.md)：各阶段需要掌握的知识与自查标准。
 - [学习笔记](notes/)：学习过程中写的技术笔记。
 - [加载预训练权重](notes/qa/03-weights.md#2-用官方权重对照输出)：下载 GPT-2 124M 权重并复现 CPU logits 对照。
+- [从零训练字符级 GPT](notes/qa/05-training.md)：用 `python -m gpt2.train` 训练、验证并从断点续训。默认记录各阶段用时，CUDA 同时采样利用率、显存、功率、温度和时钟。[性能日志说明](notes/qa/05-training.md#43-查看性能记录)
+- 用 `python -m gpt2.pretrain` 在已分词的语料上训练 GPT-2 124M。清单生成、有效批量与断点续训见[正式预训练笔记](notes/qa/06-performance.md#正式预训练的分片读取与断点续训)。
 - [开发日志](docs/dev-log.md)：项目中各项决策的记录。
 
 ## 参考资料
