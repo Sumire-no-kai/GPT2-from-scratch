@@ -401,9 +401,9 @@ y 的每个位置，就是 x 同一位置"下一个字符"的正确答案。所�
 ### 3.3 get_batch 代码逐行讲解
 
 ```python
-def get_batch(data, block_size, batch_size):
+def get_batch(data, block_size, batch_size, *, generator=None):
     length = len(data)
-    ix = torch.randint(low=0, high=length - block_size, size=(batch_size,))
+    ix = torch.randint(low=0, high=length - block_size, size=(batch_size,), generator=generator)
     x = torch.stack([data[i : i + block_size] for i in ix])
     y = torch.stack([data[i + 1 : i + 1 + block_size] for i in ix])
     return x, y
@@ -418,10 +418,10 @@ length = len(data)
 data 的长度 N。
 
 ```python
-ix = torch.randint(low=0, high=length - block_size, size=(batch_size,))
+ix = torch.randint(low=0, high=length - block_size, size=(batch_size,), generator=generator)
 ```
 
-`torch.randint` 生成随机整数，三个参数：
+`torch.randint` 生成随机整数。阶段 0 沿用默认随机数生成器，阶段 5 传入单独的 `generator`，以便在断点续训时接着抽下一批。其余三个参数决定抽取范围和数量。
 
 | 参数 | 作用 | 这里 |
 |---|---|---|

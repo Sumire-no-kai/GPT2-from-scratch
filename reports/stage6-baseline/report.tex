@@ -1,0 +1,370 @@
+% Build: tectonic report.tex   (XeTeX; needs the Noto Sans CJK SC font for the author's name)
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Sans CJK SC}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=1pt,topsep=3pt}
+\newcommand{\tok}{\,tokens}
+\graphicspath{{figures/}}
+
+\title{Reproducing GPT-2 (124M) from Scratch:\\ A Baseline Training Report}
+\author{李霄楠 (Xiaonan Li)\\ \small\url{https://xiaonan.dev} \quad \url{https://github.com/Sumire-no-kai/GPT2-from-scratch}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+We trained a 124M-parameter GPT-2 from random initialisation on 9.85 billion tokens of FineWeb-Edu, using our own PyTorch implementation of the model, data pipeline, distributed training loop and checkpointing.
+The run took 84 minutes on one node of eight H100 GPUs, with data-parallel training at 92\% scaling efficiency, and cost about US\$67 including the short tests that preceded it.
+The best checkpoint (step 17{,}000) reaches a validation loss of 3.0747; on the exact validation tokens used by Karpathy's public reproduction, on which OpenAI's released GPT-2 124M scores 3.2924, it scores 3.0773.
+Zero-shot, it improves ARC-Easy accuracy over OpenAI's model by 8.7 points (52.5\% vs 43.8\%) while PIQA is within 1.3 points (61.6\% vs 62.9\%).
+Validation loss rose by 0.026 over the last 1{,}300 steps. We trace this to the order of the training data: the last shards drift away from the validation distribution and contain more duplicated documents, and the model adapts to them, improving on unseen text from the same tail by 0.13 while losing on everything else.
+We also measure, on a single A100, how much each standard speed-up contributes (8.85$\times$ from FP32 to the full set) and show that none of them changes the loss curve beyond numerical noise.
+All numbers in this report can be regenerated from archived logs and scripts.
+\end{abstract}
+
+\section{Introduction}
+
+This report closes stage 6 of a learning project whose goal is to understand a GPT-2-class language model by building every part of it.
+Earlier stages implemented the tokenizer, the model and text generation, and verified the model by loading OpenAI's released 124M weights and matching reference logits to within $3.4\times10^{-5}$.
+Stage 6 asks the next question: trained from scratch with a modern but conventional recipe, how good does the same architecture get, what does it cost, and where do the speed and the quality come from?
+
+The recipe follows Andrej Karpathy's 2024 reproduction~\cite{karpathy2024} closely, so that the result can be compared with his and with OpenAI's model~\cite{radford2019}.
+Where we departed from it, Section~\ref{sec:decisions} gives the reason.
+The report is deliberately complete about the things that went wrong---a crash found in a short test, an 82-second storage stall, an evaluation set that could not be used, and the end-of-run rise in validation loss---because they are as instructive as the headline numbers.
+
+\section{Setup}
+\label{sec:setup}
+
+\paragraph{Model.}
+The GPT-2 small architecture: 12 pre-norm Transformer blocks, 12 heads, width 768, context 1{,}024, GELU (tanh approximation) MLPs of width 3{,}072, learned position embeddings and an output layer tied to the token embedding.
+The embedding table is padded from 50{,}257 to 50{,}304 rows (a multiple of 128) for speed; the 47 extra rows never appear as inputs or targets and are removed before evaluation and generation.
+With padding the model has 124{,}475{,}904 parameters.
+Linear and token-embedding weights are initialised from $\mathcal{N}(0, 0.02^2)$, position embeddings from $\mathcal{N}(0, 0.01^2)$ as in OpenAI's code, and the two residual output projections of each block are scaled by $1/\sqrt{2L}$.
+
+\paragraph{Data.}
+FineWeb-Edu~\cite{penedo2024} \texttt{sample-10BT}, in a public pre-tokenised export.\footnote{\url{https://huggingface.co/datasets/minhnguyent546/fineweb-edu-10BT-for-modern-gpt}, revision \texttt{7d0b4f4b}.} The export stores GPT-2 BPE ids as \texttt{uint16} in 99 training shards, 9{,}853{,}755{,}380 tokens in total, and one validation shard of 100{,}233{,}964 tokens.
+Documents are separated by \texttt{<|endoftext|>}. All 100 shards were checked against SHA-256 manifests before training.
+Training reads the shards once, in order; Section~\ref{sec:drift} shows that this order matters.
+
+\paragraph{Optimisation.}
+Table~\ref{tab:hparams} lists the hyper-parameters. They are Karpathy's, except for the number of steps, which is set by the size of this export (one pass, 18{,}794 steps of 524{,}288\tok).
+
+\begin{table}[t]
+\centering\small
+\caption{Training configuration.}
+\label{tab:hparams}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}ll@{\hspace{2em}}ll@{}}
+\toprule
+Batch per update & 524{,}288\tok{} (512 $\times$ 1{,}024) & Optimiser & AdamW, $\beta=(0.9, 0.95)$, $\epsilon=10^{-8}$ \\
+Micro-batches & 8 sequences each; 8 per GPU per update & Weight decay & 0.1 on matrices and embeddings only \\
+Steps & 18{,}794 (9.85B\tok, one pass) & Gradient clipping & global norm 1.0 \\
+Peak / final LR & $6\times10^{-4}$ / $6\times10^{-5}$ & Precision & BF16 autocast + TF32; FP32 weights \\
+Schedule & 715 linear warm-up, cosine decay & Attention & SDPA (FlashAttention) \\
+Validation & every 250 steps, 10{,}485{,}760\tok & Compilation & \texttt{torch.compile} (default mode) \\
+Seed & 1337 & Software & PyTorch 2.14.1 + CUDA 13.0, NCCL \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Checkpoints.}
+Three kinds are written by rank 0: a full checkpoint (weights, AdamW state, data position and RNG states) every 250 steps that overwrites the previous one; a retained full checkpoint every 1{,}000 steps (18 in total); and 42 weight-only BF16 snapshots at roughly logarithmic intervals (three per doubling of the step count, plus steps 0 and 18{,}794), which later work on when interpretable neurons emerge will analyse.
+
+\paragraph{Hardware and platform.}
+One RunPod Secure Cloud node with eight H100 SXM 80\,GB GPUs (US\$35.12 per hour) and a network volume in the same data centre for checkpoints. Earlier single-GPU measurements used RunPod and Google Colab; the evaluations in this report ran on Colab L4 and A100 GPUs.
+
+\section{Training system}
+\label{sec:system}
+
+\subsection{Data parallelism}
+Training uses PyTorch \texttt{DistributedDataParallel}~\cite{li2020ddp} launched with \texttt{torchrun}.
+Each update consumes 64 micro-batches; rank $r$ of $W$ reads the contiguous block of micro-batches $[r\,64/W, (r+1)\,64/W)$, so the eight GPUs together read exactly the tokens a single GPU would.
+Gradients are synchronised only on a rank's last micro-batch (\texttt{require\_backward\_grad\_sync} is off for the others), and each micro-batch loss is scaled by $W/64$, so that DDP's averaging across ranks yields the mean over all 64 micro-batches.
+Validation batches are split across ranks and the mean loss is all-reduced; rank 0 alone writes checkpoints, snapshots and logs.
+The model is compiled first and then wrapped in DDP.
+
+Correctness was established before the run in three ways.
+A test spawns two CPU processes (gloo) and checks that losses, gradient norms and weights match a single process to floating-point tolerance; deliberately making both ranks read the same data, or scaling the loss wrongly, makes it fail.
+In the short test on the training node, step-12 losses for 1, 2, 4 and 8 GPUs agreed to within $1.1\times10^{-5}$ (9.837574--9.837585).
+During the run, the per-step metrics logged independently by all eight ranks were identical for all 18{,}795 records.
+
+\subsection{Throughput and scaling}
+Figure~\ref{fig:scaling} shows throughput for 1--8 GPUs with the final configuration: 316{,}640, 598{,}175, 1{,}192{,}606 and 2{,}330{,}490\tok/s, i.e.\ 92.0\% scaling efficiency on eight GPUs.
+These steady-state values exclude the compiling first step and were computed on the training node from per-step timings; those per-step files lived on the node's container disk and were not archived.
+The archived summaries, which include the first step, give 2.23M\tok/s for eight GPUs, consistent with them.
+
+In the full run, a step without evaluation or checkpointing took 0.2307\,s (median), i.e.\ 2.27M\tok/s.
+The 4{,}490\,s of updates in the 5{,}032\,s run averaged 2.19M\tok/s; the rest went to validation (107\,s), checkpoints (369\,s, 1.5\,GB each on the network volume) and snapshots (33\,s).
+One checkpoint write stalled for 82\,s at step 13{,}000.
+During updates the GPUs reported a median 95\% ``utilisation'' at a median 612\,W.
+
+\paragraph{Model FLOPs utilisation.}
+Counting $6N + 12LTd$ floating-point operations per token~\cite{chowdhery2022palm} ($N$ = parameters excluding position embeddings, $L=12$, $T=1{,}024$, $d=768$) gives 0.855\,GFLOP per token, so 2.19M\tok/s is 235\,TFLOP/s per GPU, or 24\% of the H100's 989\,TFLOP/s dense BF16 peak.
+The near-100\% utilisation reported by \texttt{nvidia-smi} only means that a kernel was running during the sample interval; it says nothing about how much of the chip's arithmetic was used.
+A 124M model leaves the H100 under-used for two reasons: its 768-wide matrix multiplications are too small to keep the tensor cores busy, and much of the step is memory-bound work (layer norms, GELU, residual additions, the 50{,}304-way softmax) for which the H100's bandwidth advantage over the A100 (1.6$\times$) is far smaller than its compute advantage (about 3$\times$).
+The same configuration on one A100 reaches 37\% (Table~\ref{tab:speedup}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.46\linewidth]{scaling}\hfill
+\includegraphics[width=0.50\linewidth]{speedup}
+\caption{Left: throughput on one node of H100 GPUs, with efficiency relative to linear scaling. Right: cumulative speed-ups on one A100-40GB (Table~\ref{tab:speedup}).}
+\label{fig:scaling}
+\end{figure}
+
+\subsection{Where the speed comes from}
+\label{sec:speedup}
+To attribute the speed, we start from a plain FP32 implementation and turn on one technique at a time, in the order Karpathy used~\cite{karpathy2024}, on one A100-SXM4-40GB (Table~\ref{tab:speedup}).
+Every row starts from the same initial weights and reads the same real tokens (16{,}384 per step, constant learning rate $6\times10^{-4}$, 40 steps; timing is the median of the last 30).
+When the vocabulary is padded, the original rows are kept and the 47 new rows are drawn from $\mathcal{N}(0, 0.02^2)$, so that the first-step loss differs only by $\log(50304/50257)\approx0.0009$.
+
+\begin{table}[t]
+\centering\small
+\caption{Cumulative speed-ups on one A100-SXM4-40GB (124M model, 16{,}384 tokens per step). MFU uses the BF16 dense peak of 312\,TFLOP/s for every row. The last column is the largest per-step loss difference from the previous row over 40 steps.}
+\label{tab:speedup}
+\footnotesize
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Configuration & ms/step & tokens/s & vs FP32 & MFU & peak memory & max $|\Delta \text{loss}|$ \\
+\midrule
+FP32, explicit attention & 1{,}069.2 & 15{,}323 & 1.00$\times$ & 4.2\% & 17.07\,GiB & --- \\
++ TF32 matrix multiplies & 389.6 & 42{,}049 & 2.74$\times$ & 11.5\% & 17.07\,GiB & $2.4\times10^{-4}$ \\
++ BF16 autocast & 353.5 & 46{,}348 & 3.02$\times$ & 12.7\% & 16.82\,GiB & $6.9\times10^{-3}$ \\
++ \texttt{torch.compile} & 181.4 & 90{,}306 & 5.89$\times$ & 24.8\% & 14.59\,GiB & $7.1\times10^{-4}$ \\
++ SDPA (FlashAttention) & 140.3 & 116{,}738 & 7.62$\times$ & 32.0\% & 10.10\,GiB & $5.8\times10^{-4}$ \\
++ vocabulary 50{,}304 & 127.3 & 128{,}695 & 8.40$\times$ & 35.3\% & 10.10\,GiB & $1.4\times10^{-3}$ \\
++ fused AdamW & 120.8 & 135{,}671 & 8.85$\times$ & 37.2\% & 10.10\,GiB & $4.1\times10^{-4}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+TF32 (2.74$\times$) and compilation (1.95$\times$) contribute most.
+BF16 adds only 10\% at its position in the ladder: with explicit attention and uncompiled element-wise kernels the step is dominated by memory traffic, which BF16 matrix multiplies do not reduce; once compilation fuses those kernels~\cite{ansel2024pytorch2} and FlashAttention~\cite{dao2022flashattention} stops materialising the $T\times T$ attention matrix (peak memory falls from 14.6 to 10.1\,GiB), the cheaper arithmetic pays off.
+Padding the vocabulary to a multiple of 128 gives another 10\% for 0.09\% more output rows.
+All seven rows end at a step-40 loss between 7.460 and 7.463; the largest per-step difference (BF16, $6.9\times10^{-3}$) is the expected effect of lower precision, and every other step changes the curve by at most $1.4\times10^{-3}$.
+The training run used every technique except fused AdamW, which was added to the training code afterwards and is worth another 5\% on one GPU.
+
+\section{Training dynamics}
+\label{sec:dynamics}
+
+Figure~\ref{fig:loss} shows the loss curves. Validation loss falls below OpenAI's model (on the same split) at step 6{,}000, after 3.1 billion tokens, and reaches its minimum of 3.0741 at step 17{,}500, then rises to 3.1000 at the last step.
+The gradient norm (Figure~\ref{fig:optim}) settles at 0.28 after warm-up and climbs slowly to 0.40 during the cosine decay, without spikes; there were no non-finite values, and the training loss shows no spikes either.
+Successive steps differ by about $\pm0.05$ in training loss because each update sees a new half-million tokens from roughly 500 documents of very different difficulty; the validation loss, measured on a fixed set, is smooth.
+A weak ripple with a period of 190 steps---one training shard---survives a 100-step moving average: relative to each shard's mean, the first tenth of a shard is 0.011 harder than the last, about twice what the overall downward trend produces over one shard. The documents within a shard are not perfectly mixed, but the effect is small.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{loss}
+\caption{Training loss (100-step moving mean of the loss of each batch before its update) and validation loss. The dashed line is OpenAI's GPT-2 124M on the same validation tokens.}
+\label{fig:loss}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{optim}
+\caption{Global gradient norm before clipping and the learning-rate schedule.}
+\label{fig:optim}
+\end{figure}
+
+\subsection{Why validation loss rises at the end}
+\label{sec:drift}
+Because training makes a single pass over the data, the training loss of each batch is itself a held-out estimate: the model has never seen that batch.
+If the training stream and the validation set came from the same distribution the two curves would coincide.
+They do until about step 9{,}000; after that the training loss falls faster, and the gap reaches $-0.13$ at step 17{,}000 and $-0.32$ at the end (Figure~\ref{fig:drift}a).
+The mean training loss per shard (Figure~\ref{fig:drift}b) falls by 0.005--0.01 per shard through most of the run, but by 0.13 over the last six.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{drift}
+\caption{(a) Training loss (100-step mean) minus validation loss at each evaluation. (b) Mean training loss of the steps that read each 100M-token shard.}
+\label{fig:drift}
+\end{figure}
+
+To test this directly we took the first 10 million tokens of four training shards and of a second region of the validation shard (Table~\ref{tab:shards}, Figure~\ref{fig:shards}).
+The unigram distribution of the tail shards moves away from the validation set: the Jensen--Shannon divergence rises from 0.0053 (the validation set against itself, our noise floor) to 0.0229 for shard 98.
+Exact duplicate documents also become common at the very end: 4.6\% of shard 98's tokens belong to documents that occur more than once within the sample, against 0.2--0.9\% earlier.
+We then fixed two checkpoints and scored both on the same windows.
+Relative to step 17{,}000, the final model is worse on the validation set and on shard 49 (by 0.027 and 0.031), and better on shards 90, 95 and 98, increasingly so towards the end.
+The decisive row is the last one: the 284{,}896 tokens at the end of shard 98 that the run never read (training stops at the last full batch), none of which duplicate a document in the four samples.
+On this unseen tail text the final model is better by $0.126\pm0.004$, on 99.6\% of windows.
+A small independent re-analysis of the same checkpoints, with different sample positions, reached the same conclusions.
+
+\begin{table}[t]
+\centering\small
+\caption{Samples of the training stream and of the validation shard. JSD and duplicates use the first 10M tokens of each sample; losses use its first 2{,}048 windows of 1{,}024 tokens (278 windows for the unread tail). $\Delta$ = final $-$ step 17{,}000, paired over windows, $\pm$ one standard error.}
+\label{tab:shards}
+\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Sample & JSD vs validation & Duplicated tokens & Step 17{,}000 & Step 18{,}794 & $\Delta$ \\
+\midrule
+Validation, another region & 0.0053 & 0.00\% & 3.0761 & 3.1030 & $+0.027\pm0.001$ \\
+Shard 49 (steps 9{,}348--9{,}537) & 0.0053 & 0.16\% & 3.1084 & 3.1399 & $+0.031\pm0.001$ \\
+Shard 90 & 0.0093 & 0.86\% & 2.9258 & 2.9087 & $-0.017\pm0.001$ \\
+Shard 95 & 0.0116 & 0.53\% & 2.8867 & 2.8491 & $-0.038\pm0.001$ \\
+Shard 98 & 0.0229 & 4.64\% & 2.8438 & 2.7513 & $-0.093\pm0.001$ \\
+Shard 98, never read & --- & --- & 2.7713 & 2.6450 & $-0.126\pm0.004$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{shards}
+\caption{(a, b) Distribution shift and duplication in 10M-token samples. (c) Loss change from step 17{,}000 to the end of training on each sample, with two standard errors; 98* is the part of shard 98 that training never read.}
+\label{fig:shards}
+\end{figure}
+
+
+The rise in validation loss is therefore not instability, and it is not memorisation of a repeated training set in the classic sense: the improvement carries over to tail text the model never read.
+The model, trained at a small learning rate over a stretch of data that differs from the rest, shifted towards that data.
+How much of the shift comes from the change in topic mix and how much from the duplicated documents cannot be separated with these measurements, and we do not rule out that some of the duplicated documents were partly memorised.
+Shuffling documents across the whole corpus (or at least across shards) would remove the effect; we did not re-train, because the baseline's purpose is a fixed reference and both checkpoints are usable (Section~\ref{sec:decisions}).
+
+\section{Evaluation}
+\label{sec:eval}
+
+All evaluations use the 50{,}257 real tokens only (the padded rows are dropped before the softmax; including them changes no loss in the sixth decimal) and BF16 autocast for validation loss, matching the precision of the in-run evaluation.
+They reproduce the logged values: 3.074749 vs 3.0747 at step 17{,}000, and 3.099990 vs 3.099992 for the final BF16 snapshot.
+
+\subsection{Validation loss against OpenAI's GPT-2}
+Table~\ref{tab:val} compares the three models on two sets of 10{,}485{,}760 positions (10{,}240 windows of 1{,}024): our validation split, and the validation tokens of Karpathy's \texttt{build-nanogpt}, which we rebuilt by running his tokenisation over \texttt{sample-10BT} in dataset order (10{,}210 documents).
+The two splits contain different documents.
+FineWeb-Edu's history was squashed in July 2025, so the exact revision he used is no longer addressable, but OpenAI's model scores 3.292393 on our rebuild against the 3.2924 recorded in his notebook, which confirms the rebuild is the same text.
+
+\begin{table}[t]
+\centering\small
+\caption{Validation loss (mean next-token cross-entropy, nats). Differences are paired over the 10{,}240 windows; $\pm$ is one standard error.}
+\label{tab:val}
+\footnotesize\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Model & Our validation split & Karpathy's validation tokens & Windows better than OpenAI \\
+\midrule
+OpenAI GPT-2 124M & 3.2999 & 3.2924 & --- \\
+Ours, step 17{,}000 & 3.0747 \,($-0.225\pm0.002$) & 3.0773 \,($-0.215\pm0.002$) & 92.6\% / 91.2\% \\
+Ours, step 18{,}794 & 3.1000 \,($-0.200\pm0.002$) & 3.1018 \,($-0.191\pm0.002$) & 90.3\% / 88.7\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both checkpoints are about 0.2 nats better than OpenAI's model, a 20\% lower perplexity (21.6 vs 27.1).
+This comparison favours our model: both validation sets are FineWeb-Edu, the distribution it was trained on, whereas OpenAI's model was trained on WebText~\cite{radford2019}.
+Karpathy's repository does not include the log of his own ten-billion-token run, so we do not quote its final validation loss.
+
+\subsection{Zero-shot multiple choice}
+Downstream ability is measured without the training-distribution advantage on two benchmarks, scored as in lm-evaluation-harness~\cite{gao2023harness}: the prompt is \texttt{Question: \ldots\textbackslash nAnswer:}, each choice is appended after a space, \emph{acc} picks the choice with the highest summed log-probability and \emph{acc\_norm} divides it by the choice's length in UTF-8 bytes.
+ARC-Easy~\cite{clark2018arc} is the 2{,}376-question test set (grade-school science); PIQA~\cite{bisk2020piqa} is the 1{,}838-question validation set (physical common sense).
+OpenAI's model scores 43.8\% and 62.9\% (acc), in line with published lm-evaluation-harness results for GPT-2 small, which validates the scoring.
+
+\begin{table}[t]
+\centering\small
+\caption{Zero-shot accuracy (\%). In brackets: paired difference from OpenAI's model in points, $\pm$ one standard error.}
+\label{tab:mc}
+\footnotesize\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Model & ARC-Easy acc & ARC-Easy acc\_norm & PIQA acc & PIQA acc\_norm \\
+\midrule
+OpenAI GPT-2 124M & 43.81 & 39.94 & 62.89 & 62.62 \\
+Ours, step 17{,}000 & 52.53 (+8.7$\pm$1.0) & 45.92 (+6.0$\pm$0.9) & 61.59 ($-$1.3$\pm$0.9) & 61.81 ($-$0.8$\pm$0.9) \\
+Ours, step 18{,}794 & 54.29 (+10.5$\pm$1.0) & 49.16 (+9.2$\pm$0.9) & 61.37 ($-$1.5$\pm$0.9) & 61.04 ($-$1.6$\pm$0.9) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:mc} shows a clear gain on ARC-Easy and parity, at most a small deficit, on PIQA.
+FineWeb-Edu was filtered for educational value, which suits science questions; everyday physical know-how is better represented in WebText's forum and how-to pages.
+The final checkpoint is 1.8 points better on ARC-Easy than step 17{,}000 ($\pm0.6$) although its validation loss is worse, which is consistent with a tail rich in school science, but we have not tested that explanation.
+
+\paragraph{Over the course of training.}
+Figure~\ref{fig:trajectory} evaluates 16 of the 42 BF16 snapshots on the first 2{,}048 validation windows and on both benchmarks.
+ARC-Easy acc passes OpenAI's model at step 5{,}161 (2.7 billion tokens, 44.4\% vs 43.8\%), about when validation loss does, and keeps rising to the end, gaining 2.7 points (acc) and 3.4 points (acc\_norm) over the last 2{,}410 steps alone, while validation loss worsens.
+PIQA rises more slowly, peaks at step 16{,}384 (63.2\% acc, level with OpenAI's 62.9\%) and then falls by 1.8 points by the end.
+Both late changes go the way the tail drift of Section~\ref{sec:drift} would push them, towards school science and away from everyday text, but at about one point of standard error per benchmark we treat the PIQA decline as suggestive rather than established.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{trajectory}
+\caption{Evaluation of BF16 snapshots against training tokens (log scale; step 0 omitted). Dashed lines: OpenAI's GPT-2 124M on the same data. Validation loss here uses the first 2{,}048 windows only.}
+\label{fig:trajectory}
+\end{figure}
+
+
+\paragraph{HellaSwag.}
+We planned to report HellaSwag~\cite{zellers2019hellaswag}, the main benchmark of Karpathy's reproduction (OpenAI's 124M model scores 29.45\% there in his evaluation).
+It is not reported: the official repository, \texttt{rowanz/hellaswag}, has been blocked on GitHub since September 2026 following a DMCA notice concerning its WikiHow-derived content, and we chose not to obtain the data from another copy.
+
+\section{Decisions and trade-offs}
+\label{sec:decisions}
+
+\begin{description}[style=unboxed,leftmargin=0pt]
+\item[Platform.] The plan was to train on Colab in resumable segments. Allocation requests for large GPUs repeatedly failed (HTTP 503), and the cost per hour of A100 time was high, so the full run moved to RunPod, which bills by the second and offers single-node 8-GPU machines. AWS was ruled out by GPU quotas in the regions available.
+\item[A100 or H100.] Measured on one GPU without compilation, H100 SXM was 1.79$\times$ faster than A100 SXM at 2.0$\times$ the price, so the A100 was slightly cheaper per token. With \texttt{torch.compile} the H100 gained 1.45$\times$ and the A100 1.29$\times$, which made the cost per token equal and the H100 twice as fast; we chose H100.
+\item[Matching Karpathy.] We padded the vocabulary to 50{,}304 and matched his validation budget (10{,}485{,}760 tokens per evaluation) after confirming each change left results unchanged. We kept OpenAI's 0.01 initialisation for position embeddings rather than his 0.02. The pre-tokenised export saved hours of CPU tokenisation, but it ties us to its document order and its own validation split; both turned out to matter.
+\item[One pass.] We trained one pass over the export (18{,}794 steps) instead of repeating data to reach exactly ten billion tokens.
+\item[Checkpoints.] Overwriting a full checkpoint every 250 steps bounds the work lost on a crash to about a minute; retaining one every 1{,}000 steps keeps optimiser state for later restarts; the 42 logarithmically spaced BF16 snapshots (250\,MB each) cost 33\,s in total and support later analysis of learning dynamics. Writing 1.5\,GB to a network volume added 7\% to the run, including one 82-second stall.
+\item[Short test first.] Twenty minutes of the 8-GPU node before the run (scaling, resume from the network volume, a 20-step comparison of continuous and interrupted training that matched to the last digit of the validation loss) found one real bug: the validation loss was all-reduced as a CPU tensor, which NCCL rejects. It would have crashed the full run at its first evaluation, before the first update.
+\item[No re-training.] After finding the end-of-run drift we kept the run: it is a valid baseline, the drift is documented, and later comparisons use the same data order. We report both the best-validation checkpoint (step 17{,}000) and the end of training.
+\item[Evaluation set.] HellaSwag was replaced by ARC-Easy and PIQA for the reason given in Section~\ref{sec:eval}.
+\end{description}
+
+\section{Cost}
+
+
+The 84-minute run itself accounts for about \$50 of the \$66.83 (Table~\ref{tab:cost}). All outputs (64\,GB: the two checkpoints used here, 18 retained checkpoints, 42 snapshots and all logs) were verified by hash and copied to cloud storage before the RunPod volume was deleted.
+
+\begin{table}[!ht]
+\centering\small
+\caption{Compute spending for stage 6 (RunPod in US dollars from its billing records; Colab in compute units).}
+\label{tab:cost}
+\begin{tabular}{@{}lr@{}}
+\toprule
+RunPod single-GPU throughput and compilation probes (7 Dec) & \$1.24 \\
+RunPod short tests, full run, transfer machines and storage (10 Dec) & \$66.83 \\
+Colab data transfer, evaluations and speed-up ladder (10--11 Dec) & 3.7 units \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations and next steps}
+\begin{itemize}
+\item One run with one seed; differences smaller than run-to-run variation (unknown here) should not be read into.
+\item The duplicate and distribution analysis samples four of 99 shards; a full deduplication of the training set against itself and against the validation split is pending. Two validation documents already appear verbatim in the sampled training text.
+\item The validation-loss comparison with OpenAI's model is in-distribution for ours; the multiple-choice benchmarks are the fairer comparison, and they are small (standard errors near one point).
+\item The scaling measurements cover one node; multi-node scaling was not tested.
+\end{itemize}
+The next stage compares the GPT-2 architecture and training recipe against modern alternatives (rotary embeddings, RMSNorm, SwiGLU; the Muon optimiser and warm-up--stable--decay schedules) at the same data order and token budget, and analyses the 42 snapshots to locate when interpretable neurons appear.
+
+\section*{Reproducibility}
+\small
+Code: \texttt{gpt2/} in the repository (\texttt{pretrain.py}, \texttt{shards.py}, \texttt{snapshots.py}, \texttt{speedup.py}); the run used commit \texttt{671fa68}. Data: the export above at revision \texttt{7d0b4f4b204a22cb132c3d3f8cf7d088b0d0c895}, with SHA-256 manifests. This report's figures and tables are produced by \texttt{reports/stage6-baseline/scripts/} from the archived logs; the per-window and per-question results are archived with the checkpoints.
+
+\begin{thebibliography}{99}\small
+\bibitem{radford2019} A.~Radford, J.~Wu, R.~Child, D.~Luan, D.~Amodei, I.~Sutskever. Language models are unsupervised multitask learners. OpenAI technical report, 2019.
+\bibitem{karpathy2024} A.~Karpathy. \emph{build-nanogpt}: Let's reproduce GPT-2 (124M). \url{https://github.com/karpathy/build-nanogpt}, 2024.
+\bibitem{penedo2024} G.~Penedo, H.~Kydl{\'\i}{\v c}ek, L.~Ben Allal, A.~Lozhkov, M.~Mitchell, C.~Raffel, L.~Von Werra, T.~Wolf. The FineWeb datasets: decanting the web for the finest text data at scale. NeurIPS Datasets and Benchmarks, 2024.
+\bibitem{li2020ddp} S.~Li et al. PyTorch Distributed: experiences on accelerating data parallel training. VLDB, 2020.
+\bibitem{ansel2024pytorch2} J.~Ansel et al. PyTorch 2: faster machine learning through dynamic Python bytecode transformation and graph compilation. ASPLOS, 2024.
+\bibitem{dao2022flashattention} T.~Dao, D.~Y.~Fu, S.~Ermon, A.~Rudra, C.~R{\'e}. FlashAttention: fast and memory-efficient exact attention with IO-awareness. NeurIPS, 2022.
+\bibitem{chowdhery2022palm} A.~Chowdhery et al. PaLM: scaling language modeling with pathways. JMLR, 2023.
+\bibitem{gao2023harness} L.~Gao et al. A framework for few-shot language model evaluation (lm-evaluation-harness). Zenodo, 2023.
+\bibitem{clark2018arc} P.~Clark et al. Think you have solved question answering? Try ARC, the AI2 reasoning challenge. arXiv:1803.05457, 2018.
+\bibitem{bisk2020piqa} Y.~Bisk, R.~Zellers, R.~Le Bras, J.~Gao, Y.~Choi. PIQA: reasoning about physical commonsense in natural language. AAAI, 2020.
+\bibitem{zellers2019hellaswag} R.~Zellers, A.~Holtzman, Y.~Bisk, A.~Farhadi, Y.~Choi. HellaSwag: can a machine really finish your sentence? ACL, 2019.
+\end{thebibliography}
+\end{document}

@@ -46,7 +46,7 @@ class TrainingPerformance:
         self.log = log
         self.tokens_per_step = tokens_per_step
         self.started = time.monotonic()
-        self.phase_seconds = dict.fromkeys(("update", "evaluation", "checkpoint", "generation"), 0.0)
+        self.phase_seconds = dict.fromkeys(("update", "evaluation", "checkpoint", "generation", "snapshot"), 0.0)
         self.activity: tuple[str, int | None] = ("between_phases", None)
         self.updates = 0
         self.gpu_samples = 0
