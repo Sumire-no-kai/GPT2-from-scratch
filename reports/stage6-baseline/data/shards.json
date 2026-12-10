@@ -1,0 +1,101 @@
+{
+ "stats": {
+  "shard49": {
+   "documents": 9595,
+   "mean_doc_tokens": 1041.1547681083898,
+   "duplicate_token_pct": 0.16075268171389445,
+   "jsd_vs_val_head": 0.005306858124084697,
+   "documents_also_in_val_head": 2
+  },
+  "shard90": {
+   "documents": 8972,
+   "mean_doc_tokens": 1113.4359117253678,
+   "duplicate_token_pct": 0.86308492096947,
+   "jsd_vs_val_head": 0.009292458396391605,
+   "documents_also_in_val_head": 0
+  },
+  "shard95": {
+   "documents": 8979,
+   "mean_doc_tokens": 1112.534023833389,
+   "duplicate_token_pct": 0.5324420991240453,
+   "jsd_vs_val_head": 0.011594051233743885,
+   "documents_also_in_val_head": 0
+  },
+  "shard98": {
+   "documents": 10019,
+   "mean_doc_tokens": 992.6792095019463,
+   "duplicate_token_pct": 4.643274805585918,
+   "jsd_vs_val_head": 0.022901867900858235,
+   "documents_also_in_val_head": 0
+  },
+  "val_head": {
+   "documents": 9612,
+   "mean_doc_tokens": 1039.2194132334582,
+   "duplicate_token_pct": 0.0,
+   "jsd_vs_val_head": null,
+   "documents_also_in_val_head": 0
+  },
+  "val_other": {
+   "documents": 9508,
+   "mean_doc_tokens": 1050.6711190576357,
+   "duplicate_token_pct": 0.0,
+   "jsd_vs_val_head": 0.005287439789126674,
+   "documents_also_in_val_head": 0
+  },
+  "shard98_unseen": {
+   "documents": 365,
+   "documents_kept_after_dedup": 365,
+   "tokens_kept": 284896
+  }
+ },
+ "checkpoint_comparison": {
+  "shard49": {
+   "windows": 2048,
+   "s17000": 3.1084335096529685,
+   "final": 3.139880109752994,
+   "diff": 0.031446600100025535,
+   "se": 0.000563095015787901,
+   "final_better_pct": 7.763671875
+  },
+  "shard90": {
+   "windows": 2048,
+   "s17000": 2.9257935641217045,
+   "final": 2.9087253896868788,
+   "diff": -0.017068174434825778,
+   "se": 0.000661129429674879,
+   "final_better_pct": 69.82421875
+  },
+  "shard95": {
+   "windows": 2048,
+   "s17000": 2.8867362427408807,
+   "final": 2.8490536641329527,
+   "diff": -0.03768257860792801,
+   "se": 0.0007527689183920492,
+   "final_better_pct": 90.869140625
+  },
+  "shard98": {
+   "windows": 2048,
+   "s17000": 2.8438333211815916,
+   "final": 2.7512813181383535,
+   "diff": -0.09255200304323807,
+   "se": 0.0010271382693531116,
+   "final_better_pct": 99.853515625
+  },
+  "val_other": {
+   "windows": 2048,
+   "s17000": 3.0760852100793272,
+   "final": 3.1030091298162006,
+   "diff": 0.02692391973687336,
+   "se": 0.0007043714933349685,
+   "final_better_pct": 13.232421875
+  },
+  "shard98_unseen": {
+   "windows": 278,
+   "s17000": 2.771268611331638,
+   "final": 2.6449618266640806,
+   "diff": -0.1263067846675571,
+   "se": 0.004075708490545403,
+   "final_better_pct": 99.64028776978418
+  }
+ }
+}

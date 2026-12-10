@@ -1,0 +1,27 @@
+{
+ "steady_state_tokens_per_s": {
+  "1": 316640,
+  "2": 598175,
+  "4": 1192606,
+  "8": 2330490
+ },
+ "steady_state_note": "computed on the pod from per-step update timings, excluding the compiling first step; the per-step files were on the pod's container disk and were not archived",
+ "archived": {
+  "1": {
+   "loss_step12": 9.837583541870117,
+   "per_rank_tokens_per_s_incl_compile": 162773.26
+  },
+  "2": {
+   "loss_step12": 9.837574005126953,
+   "per_rank_tokens_per_s_incl_compile": 225443.3
+  },
+  "4": {
+   "loss_step12": 9.837579727172852,
+   "per_rank_tokens_per_s_incl_compile": 270473.65
+  },
+  "8": {
+   "loss_step12": 9.83758544921875,
+   "per_rank_tokens_per_s_incl_compile": 278422.05
+  }
+ }
+}
