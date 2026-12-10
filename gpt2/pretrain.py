@@ -254,8 +254,9 @@ def run_pretraining(
                         val, distributed.rank * local_evals * eval_width,
                         eval_batch_size, config.block_size, local_evals,
                     )
+                    # NCCL 只能归约 GPU 上的张量，标量要放回训练设备。
                     metrics["val_loss"] = distributed.mean(
-                        torch.tensor(evaluate_batches(compiled, batches)),
+                        torch.tensor(evaluate_batches(compiled, batches), device=device),
                     ).item()
             if distributed.is_main:
                 if step in steps_to_save and (step > start or not resume):
