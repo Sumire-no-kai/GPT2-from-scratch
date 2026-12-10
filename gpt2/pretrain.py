@@ -22,7 +22,7 @@ from gpt2.shards import TokenShards
 from gpt2.snapshots import open_archive, save_snapshot, snapshot_steps
 from gpt2.training import (
     TrainConfig, atomic_save, batch_loss, capture_rng, evaluate_batches, learning_rate,
-    make_optimizer, restore_rng,
+    load_optimizer_state, make_optimizer, restore_rng,
 )
 
 
@@ -204,10 +204,12 @@ def run_pretraining(
             vocab_size=vocab_size, max_seq_len=config.block_size, embedding_dim=config.embedding_dim,
             num_heads=config.num_heads, num_layers=config.num_layers, use_sdpa=True,
         )
-    optimizer = make_optimizer(model, config)
+    # CUDA 上用融合 AdamW：数学上与默认实现相同，把各参数的更新合进少数几个内核（12-11 加速表单卡约快 5%）。
+    fused_adamw = device.type == "cuda"
+    optimizer = make_optimizer(model, config, fused=fused_adamw)
     if state is not None:
         model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
+        load_optimizer_state(optimizer, state["optimizer"], fused=fused_adamw)  # 旧断点存的是普通 AdamW。
         restore_rng(state, model.embeddings.wte.weight.device)
         del state  # 释放加载时的权重副本与已搬到设备的 AdamW 状态。
 
@@ -229,7 +231,7 @@ def run_pretraining(
         "train_manifest_sha256": train.fingerprint, "val_manifest_sha256": val.fingerprint,
         "config": asdict(config), "eval_batch_size": eval_batch_size, "eval_batches": eval_batches,
         "eval_interval": eval_interval, "checkpoint_interval": checkpoint_interval,
-        "retain_interval": retain_interval, "compile": compile_model,
+        "retain_interval": retain_interval, "compile": compile_model, "fused_adamw": fused_adamw,
         "rank": distributed.rank, "world_size": world,
         "deterministic": torch.are_deterministic_algorithms_enabled(),
     }

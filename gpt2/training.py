@@ -68,8 +68,11 @@ def learning_rate(step: int, config: TrainConfig) -> float:
     return config.min_lr + (config.peak_lr - config.min_lr) * cosine
 
 
-def make_optimizer(model: GPT2, config: TrainConfig) -> torch.optim.AdamW:
-    """矩阵使用 AdamW 的权重衰减，偏置和归一化的一维参数只做梯度更新。"""
+def make_optimizer(model: GPT2, config: TrainConfig, *, fused: bool = False) -> torch.optim.AdamW:
+    """矩阵使用 AdamW 的权重衰减，偏置和归一化的一维参数只做梯度更新。
+
+    fused=True 把所有参数的 AdamW 更新合进少数几个内核，数学上与默认实现相同。
+    """
     # parameters() 会消除共享引用，token 表与输出层共享的矩阵只会更新一次。
     matrices = [p for p in model.parameters() if p.ndim >= 2]
     vectors = [p for p in model.parameters() if p.ndim < 2]
@@ -77,7 +80,22 @@ def make_optimizer(model: GPT2, config: TrainConfig) -> torch.optim.AdamW:
         {"params": matrices, "weight_decay": config.weight_decay},
         {"params": vectors, "weight_decay": 0.0},
     ]
-    return torch.optim.AdamW(groups, lr=config.peak_lr, betas=(0.9, 0.95))
+    return torch.optim.AdamW(groups, lr=config.peak_lr, betas=(0.9, 0.95), fused=fused)
+
+
+def load_optimizer_state(optimizer: torch.optim.AdamW, state: dict, *, fused: bool) -> None:
+    """载入 AdamW 状态，并按当前设置恢复 fused。
+
+    load_state_dict 会用存档里的参数组覆盖 fused，普通 AdamW 的旧断点会让融合实现悄悄退回默认实现。
+    融合实现要求 step 是参数所在设备上的 float32 张量；默认实现把 step 放在 CPU 上，
+    所以 CUDA 融合断点换到 MPS 或 CPU 续训时，step 也要搬回 CPU。
+    """
+    optimizer.load_state_dict(state)
+    for group in optimizer.param_groups:
+        group["fused"] = fused
+    for param, values in optimizer.state.items():
+        device = param.device if fused else torch.device("cpu")
+        values["step"] = values["step"].to(device=device, dtype=torch.float32)
 
 
 def batch_loss(model: GPT2, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
