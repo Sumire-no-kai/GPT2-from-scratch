@@ -41,6 +41,21 @@ def open_archive(directory: Path, signature: dict, steps: set[int], state: dict 
     return archive_id
 
 
+def trim_vocab(weights: dict[str, torch.Tensor], vocab_size: int = 50_257) -> dict[str, torch.Tensor]:
+    """把输出层补齐过的权重切回前 vocab_size 行，返回可载入 GPT2(vocab_size) 的新字典。
+
+    训练时词表补到 50304，多出的行从不作为输入或目标。J-lens 分析、HellaSwag、
+    文本生成和与官方权重对比都先调用本函数，softmax 就只覆盖真实词表。
+    """
+    table = weights["embeddings.wte.weight"]  # (V_padded, C)
+    if table.shape[0] < vocab_size:
+        raise ValueError(f"weights have {table.shape[0]} vocabulary rows, fewer than {vocab_size}")
+    trimmed = dict(weights)
+    trimmed["embeddings.wte.weight"] = table[:vocab_size]  # (V, C)
+    trimmed["lm_head.weight"] = trimmed["embeddings.wte.weight"]  # 保持输入表与输出层共享。
+    return trimmed
+
+
 def save_snapshot(directory: Path, model: GPT2, step: int, signature: dict, archive_id: str) -> None:
     # 两个键指向同一个参数。转换一次，避免序列化两份 BF16 词表。
     weights = {name: tensor.to(device="cpu", dtype=torch.bfloat16)

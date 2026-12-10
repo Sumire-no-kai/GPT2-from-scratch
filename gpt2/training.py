@@ -82,7 +82,8 @@ def make_optimizer(model: GPT2, config: TrainConfig) -> torch.optim.AdamW:
 
 def batch_loss(model: GPT2, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """输入和标签都是 (B,T)。返回这 B×T 个下一个 token 的平均负对数概率（标量）。"""
-    device = model.embeddings.wte.weight.device
+    # 经 torch.compile 或 DDP 包装后没有 embeddings 属性，从参数取设备。
+    device = next(model.parameters()).device
     # 在原生支持 bf16 的 CUDA 卡上只降低部分前向运算的精度，主权重仍是 float32。
     precision = nullcontext()
     if device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
