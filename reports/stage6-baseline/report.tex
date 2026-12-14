@@ -20,7 +20,7 @@
 
 \title{Reproducing GPT-2 (124M) from Scratch:\\ A Baseline Training Report}
 \author{李霄楠 (Xiaonan Li)\\ \small\url{https://xiaonan.dev} \quad \url{https://github.com/Sumire-no-kai/GPT2-from-scratch}}
-\date{December 2026}
+\date{December 2026 \\ \small Revised 14 December 2026: the training data is sorted by quality score (Section~\ref{sec:drift}); Karpathy's validation documents were seen in training (Section~\ref{sec:eval}).}
 
 \begin{document}
 \maketitle
@@ -29,9 +29,9 @@
 \noindent
 We trained a 124M-parameter GPT-2 from random initialisation on 9.85 billion tokens of FineWeb-Edu, using our own PyTorch implementation of the model, data pipeline, distributed training loop and checkpointing.
 The run took 84 minutes on one node of eight H100 GPUs, with data-parallel training at 92\% scaling efficiency, and cost about US\$67 including the short tests that preceded it.
-The best checkpoint (step 17{,}000) reaches a validation loss of 3.0747; on the exact validation tokens used by Karpathy's public reproduction, on which OpenAI's released GPT-2 124M scores 3.2924, it scores 3.0773.
+The best checkpoint (step 17{,}000) reaches a validation loss of 3.0747 on its held-out split, where OpenAI's released GPT-2 124M scores 3.2999.
 Zero-shot, it improves ARC-Easy accuracy over OpenAI's model by 8.7 points (52.5\% vs 43.8\%) while PIQA is within 1.3 points (61.6\% vs 62.9\%).
-Validation loss rose by 0.026 over the last 1{,}300 steps. We trace this to the order of the training data: the last shards drift away from the validation distribution and contain more duplicated documents, and the model adapts to them, improving on unseen text from the same tail by 0.13 while losing on everything else.
+Validation loss rose by 0.026 over the last 1{,}300 steps. We trace this to the order of the training data: the public pre-tokenised export we used is sorted by FineWeb-Edu's educational-quality score, from lowest to highest, so reading it once is an unannounced low-to-high quality curriculum. In its last shards the model improves on unseen text of the same kind by 0.13 while losing on everything else; ARC-Easy keeps rising to the end while PIQA falls.
 We also measure, on a single A100, how much each standard speed-up contributes (8.85$\times$ from FP32 to the full set) and show that none of them changes the loss curve beyond numerical noise.
 All numbers in this report can be regenerated from archived logs and scripts.
 \end{abstract}
@@ -58,7 +58,7 @@ Linear and token-embedding weights are initialised from $\mathcal{N}(0, 0.02^2)$
 \paragraph{Data.}
 FineWeb-Edu~\cite{penedo2024} \texttt{sample-10BT}, in a public pre-tokenised export.\footnote{\url{https://huggingface.co/datasets/minhnguyent546/fineweb-edu-10BT-for-modern-gpt}, revision \texttt{7d0b4f4b}.} The export stores GPT-2 BPE ids as \texttt{uint16} in 99 training shards, 9{,}853{,}755{,}380 tokens in total, and one validation shard of 100{,}233{,}964 tokens.
 Documents are separated by \texttt{<|endoftext|>}. All 100 shards were checked against SHA-256 manifests before training.
-Training reads the shards once, in order; Section~\ref{sec:drift} shows that this order matters.
+Training reads the shards once, in order. We found after the run that the export is sorted by the dataset's educational-quality score (Section~\ref{sec:drift}); its validation split is a separate 1\% of documents.
 
 \paragraph{Optimisation.}
 Table~\ref{tab:hparams} lists the hyper-parameters. They are Karpathy's, except for the number of steps, which is set by the size of this export (one pass, 18{,}794 steps of 524{,}288\tok).
@@ -164,7 +164,7 @@ The training run used every technique except fused AdamW, which was added to the
 Figure~\ref{fig:loss} shows the loss curves. Validation loss falls below OpenAI's model (on the same split) at step 6{,}000, after 3.1 billion tokens, and reaches its minimum of 3.0741 at step 17{,}500, then rises to 3.1000 at the last step.
 The gradient norm (Figure~\ref{fig:optim}) settles at 0.28 after warm-up and climbs slowly to 0.40 during the cosine decay, without spikes; there were no non-finite values, and the training loss shows no spikes either.
 Successive steps differ by about $\pm0.05$ in training loss because each update sees a new half-million tokens from roughly 500 documents of very different difficulty; the validation loss, measured on a fixed set, is smooth.
-A weak ripple with a period of 190 steps---one training shard---survives a 100-step moving average: relative to each shard's mean, the first tenth of a shard is 0.011 harder than the last, about twice what the overall downward trend produces over one shard. The documents within a shard are not perfectly mixed, but the effect is small.
+A weak ripple with a period of 190 steps---one training shard---survives a 100-step moving average: relative to each shard's mean, the first tenth of a shard is 0.011 harder than the last, about twice what the overall downward trend produces over one shard. This is what the sorted order of the data predicts: scores rise within every shard as well as across shards (Section~\ref{sec:drift}), so each shard starts with its hardest documents. The effect is small.
 
 \begin{figure}[t]
 \centering
@@ -194,7 +194,16 @@ The mean training loss per shard (Figure~\ref{fig:drift}b) falls by 0.005--0.01 
 \label{fig:drift}
 \end{figure}
 
-To test this directly we took the first 10 million tokens of four training shards and of a second region of the validation shard (Table~\ref{tab:shards}, Figure~\ref{fig:shards}).
+\paragraph{The export is sorted by quality score.}
+FineWeb-Edu attaches to every document the score of a classifier for educational value; \texttt{sample-10BT} keeps documents scoring at least 2.5.
+We took the first 2{,}000 documents of \texttt{sample-10BT} in dataset order, with their scores, tokenised them, and looked each one up exactly in our training shards.
+The first 42 documents of shard 0 are precisely the 42 of them with the lowest score in the dataset (2.516), in their original relative order; the one found in shard 49 scores 2.92 (the median of the 2{,}000 is 2.94); the nine found in shard 98 score 4.28--4.59 (their 99th percentile is 4.16); and within each shard the scores never decrease.
+The export (9{,}672{,}101 documents, the same as \texttt{sample-10BT}) is therefore a stable ascending sort by score, with about 1\% held out as the validation split.
+The run thus read the lowest-quality documents first and the highest-quality ones last.
+Its card does not mention the ordering; Karpathy's own pipeline reads \texttt{sample-10BT} in its original, unsorted order.
+
+\paragraph{What the tail does to the model.}
+To measure the effect we took the first 10 million tokens of four training shards and of a second region of the validation shard (Table~\ref{tab:shards}, Figure~\ref{fig:shards}).
 The unigram distribution of the tail shards moves away from the validation set: the Jensen--Shannon divergence rises from 0.0053 (the validation set against itself, our noise floor) to 0.0229 for shard 98.
 Exact duplicate documents also become common at the very end: 4.6\% of shard 98's tokens belong to documents that occur more than once within the sample, against 0.2--0.9\% earlier.
 We then fixed two checkpoints and scored both on the same windows.
@@ -231,9 +240,9 @@ Shard 98, never read & --- & --- & 2.7713 & 2.6450 & $-0.126\pm0.004$ \\
 
 
 The rise in validation loss is therefore not instability, and it is not memorisation of a repeated training set in the classic sense: the improvement carries over to tail text the model never read.
-The model, trained at a small learning rate over a stretch of data that differs from the rest, shifted towards that data.
-How much of the shift comes from the change in topic mix and how much from the duplicated documents cannot be separated with these measurements, and we do not rule out that some of the duplicated documents were partly memorised.
-Shuffling documents across the whole corpus (or at least across shards) would remove the effect; we did not re-train, because the baseline's purpose is a fixed reference and both checkpoints are usable (Section~\ref{sec:decisions}).
+At a small learning rate, the model spent its last stretch on the highest-scoring documents, whose vocabulary and topics differ from the mixed-quality validation set, and shifted towards them.
+How much of the shift comes from quality score itself, from the topic mix that comes with it, and from the duplicated documents cannot be separated with these measurements, and we do not rule out that some duplicated documents were partly memorised.
+Shuffling the corpus would remove the effect. We did not re-train, because the baseline's purpose is a fixed reference and both checkpoints are usable (Section~\ref{sec:decisions}); a controlled study of this accidental curriculum is under way.
 
 \section{Evaluation}
 \label{sec:eval}
@@ -245,10 +254,13 @@ They reproduce the logged values: 3.074749 vs 3.0747 at step 17{,}000, and 3.099
 Table~\ref{tab:val} compares the three models on two sets of 10{,}485{,}760 positions (10{,}240 windows of 1{,}024): our validation split, and the validation tokens of Karpathy's \texttt{build-nanogpt}, which we rebuilt by running his tokenisation over \texttt{sample-10BT} in dataset order (10{,}210 documents).
 The two splits contain different documents.
 FineWeb-Edu's history was squashed in July 2025, so the exact revision he used is no longer addressable, but OpenAI's model scores 3.292393 on our rebuild against the 3.2924 recorded in his notebook, which confirms the rebuild is the same text.
+These are, however, the first documents of \texttt{sample-10BT}, and our sorted export spreads all but about 1\% of them through its training stream by score (Section~\ref{sec:drift}; we confirmed 52 individually).
+Our model has seen almost every one of them once, so its numbers in that column are not held-out results; we keep them only for completeness.
+Our own split remains held out.
 
 \begin{table}[t]
 \centering\small
-\caption{Validation loss (mean next-token cross-entropy, nats). Differences are paired over the 10{,}240 windows; $\pm$ is one standard error.}
+\caption{Validation loss (mean next-token cross-entropy, nats). Differences are paired over the 10{,}240 windows; $\pm$ is one standard error. Our models saw about 99\% of the documents in Karpathy's split during training; only our own split is held out for them.}
 \label{tab:val}
 \footnotesize\setlength{\tabcolsep}{5pt}
 \begin{tabular}{@{}lccc@{}}
@@ -262,7 +274,7 @@ Ours, step 18{,}794 & 3.1000 \,($-0.200\pm0.002$) & 3.1018 \,($-0.191\pm0.002$) 
 \end{tabular}
 \end{table}
 
-Both checkpoints are about 0.2 nats better than OpenAI's model, a 20\% lower perplexity (21.6 vs 27.1).
+On our held-out split both checkpoints are about 0.2 nats better than OpenAI's model, a 20\% lower perplexity (21.6 vs 27.1).
 This comparison favours our model: both validation sets are FineWeb-Edu, the distribution it was trained on, whereas OpenAI's model was trained on WebText~\cite{radford2019}.
 Karpathy's repository does not include the log of his own ten-billion-token run, so we do not quote its final validation loss.
 
@@ -289,7 +301,7 @@ Ours, step 18{,}794 & 54.29 (+10.5$\pm$1.0) & 49.16 (+9.2$\pm$0.9) & 61.37 ($-$1
 
 Table~\ref{tab:mc} shows a clear gain on ARC-Easy and parity, at most a small deficit, on PIQA.
 FineWeb-Edu was filtered for educational value, which suits science questions; everyday physical know-how is better represented in WebText's forum and how-to pages.
-The final checkpoint is 1.8 points better on ARC-Easy than step 17{,}000 ($\pm0.6$) although its validation loss is worse, which is consistent with a tail rich in school science, but we have not tested that explanation.
+The final checkpoint is 1.8 points better on ARC-Easy than step 17{,}000 ($\pm0.6$) although its validation loss is worse, which is consistent with the tail holding the documents with the highest educational scores (Section~\ref{sec:drift}); the controlled study will test it.
 
 \paragraph{Over the course of training.}
 Figure~\ref{fig:trajectory} evaluates 16 of the 42 BF16 snapshots on the first 2{,}048 validation windows and on both benchmarks.
@@ -315,7 +327,7 @@ It is not reported: the official repository, \texttt{rowanz/hellaswag}, has been
 \begin{description}[style=unboxed,leftmargin=0pt]
 \item[Platform.] The plan was to train on Colab in resumable segments. Allocation requests for large GPUs repeatedly failed (HTTP 503), and the cost per hour of A100 time was high, so the full run moved to RunPod, which bills by the second and offers single-node 8-GPU machines. AWS was ruled out by GPU quotas in the regions available.
 \item[A100 or H100.] Measured on one GPU without compilation, H100 SXM was 1.79$\times$ faster than A100 SXM at 2.0$\times$ the price, so the A100 was slightly cheaper per token. With \texttt{torch.compile} the H100 gained 1.45$\times$ and the A100 1.29$\times$, which made the cost per token equal and the H100 twice as fast; we chose H100.
-\item[Matching Karpathy.] We padded the vocabulary to 50{,}304 and matched his validation budget (10{,}485{,}760 tokens per evaluation) after confirming each change left results unchanged. We kept OpenAI's 0.01 initialisation for position embeddings rather than his 0.02. The pre-tokenised export saved hours of CPU tokenisation, but it ties us to its document order and its own validation split; both turned out to matter.
+\item[Matching Karpathy.] We padded the vocabulary to 50{,}304 and matched his validation budget (10{,}485{,}760 tokens per evaluation) after confirming each change left results unchanged. We kept OpenAI's 0.01 initialisation for position embeddings rather than his 0.02. The pre-tokenised export saved hours of CPU tokenisation, but it ties us to its document order and its own validation split. Both turned out to matter: the order is sorted by quality score, which shaped the end of the run (Section~\ref{sec:drift}), and Karpathy's validation documents sit inside its training split. Checking the order of a third-party export before training would have caught this.
 \item[One pass.] We trained one pass over the export (18{,}794 steps) instead of repeating data to reach exactly ten billion tokens.
 \item[Checkpoints.] Overwriting a full checkpoint every 250 steps bounds the work lost on a crash to about a minute; retaining one every 1{,}000 steps keeps optimiser state for later restarts; the 42 logarithmically spaced BF16 snapshots (250\,MB each) cost 33\,s in total and support later analysis of learning dynamics. Writing 1.5\,GB to a network volume added 7\% to the run, including one 82-second stall.
 \item[Short test first.] Twenty minutes of the 8-GPU node before the run (scaling, resume from the network volume, a 20-step comparison of continuous and interrupted training that matched to the last digit of the validation loss) found one real bug: the validation loss was all-reduced as a CPU tensor, which NCCL rejects. It would have crashed the full run at its first evaluation, before the first update.
@@ -344,11 +356,11 @@ Colab data transfer, evaluations and speed-up ladder (10--11 Dec) & 3.7 units \\
 \section{Limitations and next steps}
 \begin{itemize}
 \item One run with one seed; differences smaller than run-to-run variation (unknown here) should not be read into.
-\item The duplicate and distribution analysis samples four of 99 shards; a full deduplication of the training set against itself and against the validation split is pending. Two validation documents already appear verbatim in the sampled training text.
+\item The ordering, duplicate and distribution analysis samples a few shards; reconstructing the score, crawl date and domain of every document in all 99 shards, and a full deduplication against the validation split, are pending. Two validation documents already appear verbatim in the sampled training text.
 \item The validation-loss comparison with OpenAI's model is in-distribution for ours; the multiple-choice benchmarks are the fairer comparison, and they are small (standard errors near one point).
 \item The scaling measurements cover one node; multi-node scaling was not tested.
 \end{itemize}
-The next stage compares the GPT-2 architecture and training recipe against modern alternatives (rotary embeddings, RMSNorm, SwiGLU; the Muon optimiser and warm-up--stable--decay schedules) at the same data order and token budget, and analyses the 42 snapshots to locate when interpretable neurons appear.
+A controlled study of the quality-sorted order (branching from step 17{,}000 with score-matched unseen documents, and a fully shuffled re-run) is planned. The next stage compares the GPT-2 architecture and training recipe against modern alternatives (rotary embeddings, RMSNorm, SwiGLU; the Muon optimiser and warm-up--stable--decay schedules) at the same data order and token budget, and analyses the 42 snapshots to locate when interpretable neurons appear.
 
 \section*{Reproducibility}
 \small
