@@ -53,21 +53,27 @@ ts, tls = step[W - 1 :], smooth(tl, W)
 
 # 1. loss curves
 fig, (a, b) = plt.subplots(1, 2, figsize=FULL)
-a.plot(ts * TOKENS_PER_STEP / 1e9, tls, color=BLUE, lw=1.1, label=f"train ({W}-step mean)")
+a.plot(ts * TOKENS_PER_STEP / 1e9, tls, color=BLUE, lw=1.1, label="training")
 a.plot(vs * TOKENS_PER_STEP / 1e9, vl, color=ORANGE, lw=1.4, label="validation")
 a.axhline(official_val, color=INK2, lw=0.8, ls="--")
 a.text(4.6, official_val + 0.05, f"OpenAI GPT-2 124M ({official_val:.3f})", color=INK2, fontsize=7)
 a.set(ylim=(2.6, 4.6), xlabel="training tokens (billions)", ylabel="loss", title="(a) full run")
-a.legend(loc="upper right")
+a.legend(loc="upper center", bbox_to_anchor=(0.39, 1.01), fontsize=7)
+early = a.inset_axes([0.68, 0.60, 0.29, 0.27])
+early.plot(ts[ts <= 1000], tls[ts <= 1000], color=BLUE, lw=1)
+early.plot(vs[vs <= 1000], vl[vs <= 1000], color=ORANGE, lw=1)
+early.set(xticks=[0, 1000], yticks=[4, 8, 11], xlim=(0, 1000), ylim=(3.5, 11.5))
+early.tick_params(labelsize=6, pad=1, length=2)
+early.set_title("early steps", fontsize=7, pad=3)
 m, mv = ts >= 12000, vs >= 12000
 b.plot(ts[m], tls[m], color=BLUE, lw=1.0)
 b.plot(vs[mv], vl[mv], color=ORANGE, lw=1.4, marker="o", ms=2)
 best = int(vs[np.argmin(vl)])
-b.axvline(best, color=INK2, lw=0.7, ls=":")
-b.annotate(f"min {vl.min():.4f} at step {best}", (best, vl.min()), xytext=(12300, 2.86), fontsize=7, color=INK,
-           arrowprops=dict(arrowstyle="-", lw=0.5, color=INK2))
-b.annotate(f"final {vl[-1]:.4f}", (vs[-1], vl[-1]), xytext=(16400, 2.80), fontsize=7, color=INK,
-           arrowprops=dict(arrowstyle="-", lw=0.5, color=INK2))
+b.plot(best, vl.min(), marker="o", color=ORANGE, ms=3.5)
+b.annotate(f"min {vl.min():.4f}\nstep {best:,}", (best, vl.min()), xytext=(16500, 2.995), fontsize=7, color=INK,
+           arrowprops=dict(arrowstyle="-", lw=0.6, color=INK2))
+b.annotate(f"final {vl[-1]:.4f}", (vs[-1], vl[-1]), xytext=(18650, 3.137), ha="right", fontsize=7, color=INK,
+           arrowprops=dict(arrowstyle="-", lw=0.6, color=INK2))
 b.set(ylim=(2.75, 3.17), xlabel="step", title="(b) last third")
 fig.tight_layout(); fig.savefig(FIG / "loss.pdf")
 if NOTES: fig.savefig(NOTES / "06-loss.png", dpi=200)
@@ -83,13 +89,23 @@ a.set(xlabel="step", ylabel="train $-$ validation loss", title="(a) train minus 
 shards = np.arange(shard.max() + 1)
 means = np.array([tl[shard == k].mean() for k in shards])
 b.plot(shards[5:], means[5:], color=BLUE, lw=1.2, marker="o", ms=1.8)
-b.set(xlabel="training shard (100M tokens each, read in order)", ylabel="mean train loss", title="(b) mean train loss per shard")
+b.set(xlabel="shard index at the start of each update", ylabel="mean train loss", title="(b) mean train loss per shard")
 fig.tight_layout(); fig.savefig(FIG / "drift.pdf"); plt.close(fig)
 
 # 3. optimisation signals
 fig, (a, b) = plt.subplots(1, 2, figsize=FULL)
-a.plot(step[W - 1 :], smooth(gn, W), color=BLUE, lw=1.1)
-a.set(ylim=(0, 1.2), xlabel="step", ylabel="global gradient norm (pre-clip)", title=f"(a) gradient norm ({W}-step mean)")
+config = load("run_summary.json")["start"]["config"]
+threshold = config["grad_clip"]
+clipped = gn > threshold
+a.axhline(threshold, color=INK2, lw=0.8, ls="--")
+a.plot(step[clipped], gn[clipped], ".", ms=3, color=ORANGE, label="above threshold")
+a.plot(step[W - 1 :], smooth(gn, W), color=BLUE, lw=1.1, label=f"{W}-step mean")
+a.set(yscale="log", ylim=(0.2, 20), xlabel="step", ylabel="pre-clip norm (log scale)", title="(a) global gradient norm")
+a.set_yticks([0.25, 0.5, 1, 2, 5, 10, 20], labels=["0.25", "0.5", "1", "2", "5", "10", "20"])
+a.legend(loc="upper right", fontsize=7)
+peak = np.argmax(np.where(step > config["warmup_steps"], gn, -np.inf))
+a.annotate(f"{gn[peak]:.2f}", (step[peak], gn[peak]), xytext=(0, 5), textcoords="offset points",
+           ha="center", fontsize=7, color=INK)
 b.plot(step, lr * 1e4, color=BLUE, lw=1.1)
 b.set(xlabel="step", ylabel=r"learning rate ($\times 10^{-4}$)", title="(b) schedule: 715 warm-up steps, cosine to 6e-5")
 fig.tight_layout(); fig.savefig(FIG / "optim.pdf"); plt.close(fig)
@@ -133,10 +149,14 @@ if (DATA / "shards.json").exists():
     a.set(xticks=range(5), xticklabels=labels, title=r"(a) JSD vs validation ($\times 10^{3}$)")
     b.bar(range(5), [sh["stats"][k]["duplicate_token_pct"] for k in order], color=BLUE, width=0.6)
     b.set(xticks=range(5), xticklabels=labels, title="(b) duplicated tokens (%)")
-    cmp = sh["checkpoint_comparison"]; keys = ["val_other", "shard49", "shard90", "shard95", "shard98", "shard98_unseen"]
+    cmp = sh["checkpoint_comparison"]
     c.axhline(0, color=INK2, lw=0.7)
-    c.errorbar(range(6), [cmp[k]["diff"] for k in keys], yerr=[2 * cmp[k]["se"] for k in keys], fmt="o", ms=3, color=ORANGE, lw=1)
-    c.set(xticks=range(6), xticklabels=labels + ["98*"], title="(c) loss: final − step 17000")
+    c.errorbar(range(5), [cmp[k]["diff"] for k in order], yerr=[2 * cmp[k]["se"] for k in order], fmt="o", ms=3, color=BLUE, lw=1)
+    tail = cmp["shard98_unseen"]
+    c.errorbar(5, tail["diff"], yerr=2 * tail["se"], fmt="D", ms=4, color=ORANGE, capsize=2)
+    c.annotate(f'unread {tail["diff"]:.3f}'.replace("-", "−"), (5, tail["diff"]), xytext=(-7, 0), textcoords="offset points",
+               ha="right", va="center", fontsize=7, color=INK)
+    c.set(xticks=range(6), xticklabels=labels + ["tail"], title="(c) loss: final − step 17000")
     for ax in (a, b, c):
         ax.set_xlabel("sample (shard)")
     fig.tight_layout(w_pad=2.0); fig.savefig(FIG / "shards.pdf"); plt.close(fig)
@@ -147,13 +167,13 @@ if (DATA / "trajectory.json").exists():
     off = next(t for t in tr if t["label"] == "official")
     x = np.array([t["step"] for t in snaps]) * TOKENS_PER_STEP / 1e9
     fig, axes = plt.subplots(1, 3, figsize=(6.3, 2.2))
-    for ax, key, title in zip(axes, ("val_loss_2m", "arc_acc_norm", "piqa_acc_norm"),
-                              ("(a) validation loss (2M tokens)", "(b) ARC-Easy acc_norm", "(c) PIQA acc_norm")):
+    for ax, key, title in zip(axes, ("val_loss_2m", "arc_acc", "piqa_acc"),
+                              ("(a) validation loss (2M tokens)", "(b) ARC-Easy accuracy", "(c) PIQA accuracy")):
         scale = 1 if key == "val_loss_2m" else 100
         ax.plot(x, [scale * t[key] for t in snaps], color=BLUE, lw=1.3, marker="o", ms=2.2)
         ax.axhline(scale * off[key], color=INK2, lw=0.8, ls="--")
         ax.set(xscale="log", xlabel="training tokens (billions)", title=title)
-    axes[0].set_ylim(2.9, 5)
+    axes[0].set_ylabel("loss (nats)")
     axes[1].set_ylabel("accuracy (%)")
     fig.tight_layout(); fig.savefig(FIG / "trajectory.pdf")
     if NOTES: fig.savefig(NOTES / "06-trajectory.png", dpi=200)

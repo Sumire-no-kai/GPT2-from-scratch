@@ -11,6 +11,7 @@ Usage: python extract.py RAW OUT
 
 import csv
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -30,6 +31,16 @@ def paired(a, b):
     """Mean and standard error of b - a over matched windows or questions."""
     d = np.asarray(b, dtype=float) - np.asarray(a, dtype=float)
     return {"diff": float(d.mean()), "se": float(d.std(ddof=1) / np.sqrt(d.size)), "negative_pct": float(100 * (d < 0).mean()), "n": int(d.size)}
+
+
+def accuracy_changes(before, after):
+    """Count paired answer changes and give the two-sided exact McNemar p-value."""
+    gains = sum(a < b for a, b in zip(before, after, strict=True))
+    losses = sum(a > b for a, b in zip(before, after, strict=True))
+    # Under the null, each discordant pair favours either checkpoint with probability 1/2.
+    n = gains + losses
+    tail = sum(math.comb(n, k) for k in range(min(gains, losses) + 1))
+    return {"gains": gains, "losses": losses, "mcnemar_p": min(1.0, 2 * tail / 2**n)}
 
 
 # ---- formal run: per-step metrics ----
@@ -105,6 +116,9 @@ for t in ("arc_easy", "piqa"):
         for m in ("s17000", "final"):
             evaluation["paired"][f"{t}:{k}:{m}-official"] = paired(mc["official"][t][k], mc[m][t][k])
         evaluation["paired"][f"{t}:{k}:final-s17000"] = paired(mc["s17000"][t][k], mc["final"][t][k])
+    evaluation["paired"][f"{t}:acc:final-s17000"].update(
+        accuracy_changes(mc["s17000"][t]["acc"], mc["final"][t]["acc"])
+    )
 (OUT / "evaluation.json").write_text(json.dumps(evaluation, indent=1))
 
 speed = json.loads((RAW / "speedup-a100.json").read_text())
